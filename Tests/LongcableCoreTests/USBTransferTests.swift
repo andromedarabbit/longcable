@@ -8,7 +8,10 @@ import IOUSBHost
 import XCTest
 @testable import LongcableCore
 
-final class FakeUSBTransport: USBTransferTransport {
+final class FakeUSBTransport: SessionDevice {
+  let location: UInt32 = 1
+  private(set) var released = false
+  func release() { released = true }
   struct Submission {
     let address: UInt8
     let data: NSMutableData?
@@ -38,10 +41,13 @@ final class FakeUSBTransport: USBTransferTransport {
   var alternateSupport: ((UInt8, UInt8) -> Bool)?
   var types: [UInt8: UInt8] = [1: 2, 2: 2, 0x81: 2, 0x82: 3]
   var packetSize = 4
+  var partialConfiguration: PartialConfiguration?
+  var controlIndices = [UInt16]()
   func endpointType(_ address: UInt8) -> UInt8? { types[address] }
   func maximumPacketSize(_ address: UInt8) -> Int? { packetSize }
   func enqueueControl(_ request: IOUSBDeviceRequest, data: NSMutableData,
     completion: @escaping (IOReturn, Int) -> Void) throws {
+    controlIndices.append(request.wIndex)
     submissions.append(Submission(address: 0, data: data, timeout: 5, completion: completion))
     events.append("enqueue:0")
   }
@@ -268,6 +274,63 @@ final class USBTransferTests: XCTestCase {
     XCTAssertEqual(reply.u32(20), 0); XCTAssertEqual(reply.u32(24), 63)
     XCTAssertEqual(peer.read(63)?.count, 63)
   }
+  func testPartialHIDConfigurationServesHeaderAndFullDescriptorAndRejectsDisk() throws {
+    let (session, peer, transport) = try fixture()
+    let partial = try XCTUnwrap(PartialConfiguration(PartialConfigurationTests.composite, opened: [0], failed: [1]))
+    transport.partialConfiguration = partial
+    transport.types[0x81] = 3
+    transport.types[0x83] = 2
+    for length: UInt32 in [9, 255] {
+      var request = header(length, endpoint: 0, length: length, flags: 1)
+      request[40] = 0x80; request[41] = 6; request[43] = 2
+      XCTAssertTrue(try session.submit(request))
+      let reply = try XCTUnwrap(peer.read(48))
+      let expected = partial.descriptor.prefix(Int(length))
+      XCTAssertEqual(reply.u32(20), 0)
+      XCTAssertEqual(Int(reply.u32(24)), expected.count)
+      XCTAssertEqual(peer.read(expected.count), expected)
+    }
+    var disk = header(1, endpoint: 0, length: 1)
+    disk[40] = 0xa1; disk[41] = 0xfe; disk[44] = 1
+    var otherSpeed = header(2, endpoint: 0, length: 9)
+    otherSpeed[40] = 0x80; otherSpeed[41] = 6; otherSpeed[43] = 7
+    var halt = header(3, endpoint: 0, direction: 0, length: 0)
+    halt[40] = 2; halt[41] = 1; halt[44] = 0x83
+    for unavailable in [disk, otherSpeed, halt, header(4, endpoint: 3)] {
+      XCTAssertTrue(try session.submit(unavailable))
+      XCTAssertEqual(try XCTUnwrap(peer.read(48)).u32(20), UInt32(bitPattern: -32))
+    }
+    XCTAssertTrue(transport.submissions.isEmpty)
+    XCTAssertTrue(transport.aborts.isEmpty)
+    XCTAssertTrue(try session.submit(header(5, length: 64)))
+    XCTAssertEqual(transport.submissions.map(\.address), [0x81])
+    finish(0, transport, session, bytes: 64)
+    XCTAssertEqual(peer.read(48)?.u32(24), 64)
+    XCTAssertEqual(peer.read(64)?.count, 64)
+  }
+
+  func testPartialDiskMapsGuestInterfaceZeroBackToPhysicalOne() throws {
+    let (session, peer, transport) = try fixture()
+    transport.partialConfiguration = try XCTUnwrap(PartialConfiguration(PartialConfigurationTests.composite, opened: [1], failed: [0]))
+    var set = header(1, endpoint: 0, direction: 0, length: 0)
+    set[40] = 0; set[41] = 9; set[42] = 1
+    XCTAssertTrue(try session.submit(set))
+    XCTAssertEqual(peer.read(48)?.u32(20), 0)
+    XCTAssertEqual(transport.configurations, [1])
+    var getLUN = header(2, endpoint: 0, length: 1)
+    getLUN[40] = 0xa1; getLUN[41] = 0xfe
+    XCTAssertTrue(try session.submit(getLUN))
+    XCTAssertEqual(transport.controlIndices, [1])
+    finish(0, transport, session, bytes: 1)
+    XCTAssertEqual(peer.read(48)?.u32(20), 0)
+    XCTAssertEqual(peer.read(1), Data([0]))
+    var select = header(3, endpoint: 0, direction: 0, length: 0)
+    select[40] = 1; select[41] = 11
+    XCTAssertTrue(try session.submit(select))
+    XCTAssertEqual(peer.read(48)?.u32(20), 0)
+    XCTAssertEqual(transport.selectedInterfaces, [1])
+  }
+
   func testShortNativeDescriptorStillOverlaysStableSerialIndex() throws {
     let (session, peer, transport) = try fixture()
     session.target.identity?.overlaySerial = true
@@ -393,13 +456,27 @@ final class USBTransferTests: XCTestCase {
     finish(2, transport, session)
     XCTAssertEqual(peer.read(48)?.u32(4), 3)
   }
+  func testInterfaceOpenFailureLogsMetadataAndNativeErrorCodesOnly() {
+    let underlying = NSError(domain: "NSMachErrorDomain", code: Int(kIOReturnNotPermitted))
+    let error = NSError(domain: "IOUSBHostErrorDomain", code: -536870199,
+      userInfo: [NSUnderlyingErrorKey: underlying, NSLocalizedDescriptionKey: "omit error details"])
+    XCTAssertEqual(interfaceOpenFailureMessage(configuration: 1, interfaceNumber: 0,
+      interfaceClass: 3, alternate: UInt32.max, error: error),
+      "USB interface open failed: configuration=1 interface=0 class=0x03 alternate=unknown:"
+        + " IOUSBHostErrorDomain -536870199 (0xe00002c9); underlying NSMachErrorDomain -536870174 (0xe00002e2)")
+    XCTAssertEqual(interfaceOpenFailureMessage(configuration: 1, interfaceNumber: UInt32.max,
+      interfaceClass: UInt32.max, alternate: 0, error: underlying),
+      "USB interface open failed: configuration=1 interface=unknown class=unknown alternate=0:"
+        + " NSMachErrorDomain -536870174 (0xe00002e2)")
+  }
   func testNativeResetFailureCannotBeAcknowledgedAsSuccessOrStartQueuedNativeWork() throws {
-    let (session, peer, transport) = try fixture()
-    transport.resetError = USBError.message("Reset failed")
+    let (session, peer, transport, logs, _) = try diagnostics()
+    transport.resetError = NSError(domain: "IOUSBHostErrorDomain", code: Int(kIOReturnInternalError))
     var request = header(1, endpoint: 0, direction: 0, length: 0)
     request[40] = 0; request[41] = 9; request[42] = 1
     XCTAssertTrue(try session.submit(request))
-    XCTAssertNotEqual(try XCTUnwrap(peer.read(48)).u32(20), 0)
+    XCTAssertEqual(try XCTUnwrap(peer.read(48)).u32(20), UInt32(bitPattern: -5))
+    XCTAssertTrue(logs().contains { $0.contains("0xe00002c9") })
     XCTAssertFalse(try session.submit(header(2)))
     XCTAssertTrue(transport.submissions.isEmpty)
   }

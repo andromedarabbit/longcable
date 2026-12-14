@@ -9,7 +9,12 @@ let pipeStalled = IOReturn(bitPattern: 0xe000_404f)
 
 // Native operations are issued on Session's serial queue. Completion handlers may
 // arrive on any queue, including synchronously inside enqueue/abort in a transport.
+extension USBTransferTransport {
+  var partialConfiguration: PartialConfiguration? { nil }
+}
+
 protocol USBTransferTransport: AnyObject {
+  var partialConfiguration: PartialConfiguration? { get }
   func endpointType(_ address: UInt8) -> UInt8?
   func maximumPacketSize(_ address: UInt8) -> Int?
   func enqueueControl(_ request: IOUSBDeviceRequest, data: NSMutableData,
@@ -341,7 +346,31 @@ final class Session {
         && transport.endpointType(address) == 2 && (transport.maximumPacketSize(address) ?? 0) > 0)
     else { finish(job, result: kIOReturnUnsupported, bytes: 0, statusOverride: -95); return }
     do {
-      if let request = job.request {
+      if var request = job.request {
+        if let partial = transport.partialConfiguration {
+          switch request.bmRequestType & 0x1f {
+          case 0:
+            if request.bmRequestType == 0x80, request.bRequest == 6,
+              request.wValue >> 8 == 2 || request.wValue >> 8 == 7 {
+              guard request.wValue == 0x0200, request.wIndex == 0 else {
+                finish(job, result: pipeStalled, bytes: 0); return
+              }
+              let count = min(partial.descriptor.count, Int(request.wLength))
+              partial.descriptor.copyBytes(to: job.data.mutableBytes.assumingMemoryBound(to: UInt8.self), count: count)
+              finish(job, result: kIOReturnSuccess, bytes: count); return
+            }
+          case 1:
+            guard Int(request.wIndex) < partial.physicalNumbers.count else {
+              finish(job, result: pipeStalled, bytes: 0); return
+            }
+            request.wIndex = UInt16(partial.physicalNumbers[Int(request.wIndex)])
+          case 2:
+            guard let endpoint = UInt8(exactly: request.wIndex), partial.endpoints.contains(endpoint) else {
+              finish(job, result: pipeStalled, bytes: 0); return
+            }
+          default: finish(job, result: pipeStalled, bytes: 0); return
+          }
+        }
         if target.identity?.overlaySerial == true && request.bmRequestType == 0x80
           && request.bRequest == 6 && request.wValue == 0x03fe {
           let descriptor = serialDescriptor(target.overlayLabel)
@@ -411,7 +440,8 @@ final class Session {
           try transport.enqueueControl(request, data: job.data, completion: callback(job))
         }
       } else {
-        guard transport.endpointType(address) != nil else {
+        guard transport.partialConfiguration?.endpoints.contains(address) != false,
+          transport.endpointType(address) != nil else {
           finish(job, result: pipeStalled, bytes: 0); return
         }
         if isIso {
@@ -533,7 +563,7 @@ final class Session {
       EventLog.shared.write("Released \(target.busID)" + (endReason.map { " (\($0))" } ?? ""))
     }
     do {
-      let identity = target.identity!
+      guard let identity = target.identity else { throw USBError.message("Device is no longer available") }
       let opened = try target.openDevice(identity) { [weak self] in
         self?.noteEnd("unplugged or reset on the Mac")
         self?.connection.interrupt()
@@ -542,7 +572,8 @@ final class Session {
         device = opened
         transport = opened
       }
-      guard connection.operation(3, 0), connection.write(identity.record) else { return }
+      let exported = opened.partialConfiguration?.export(identity) ?? identity
+      guard connection.operation(3, 0), connection.write(exported.record) else { return }
       target.attached(opened.location)
       EventLog.shared.write("Imported \(target.busID) physical port \(String(format:"%08x",opened.location))")
       while let h = connection.read(48, idle: true) {

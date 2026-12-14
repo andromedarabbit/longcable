@@ -162,6 +162,19 @@ func loadIdentity(_ config: TargetConfig, busID: String, wireID: UInt32) throws 
       registryID: registryID)
   }
 }
+func interfaceOpenFailureMessage(configuration: UInt8, interfaceNumber: UInt32,
+  interfaceClass: UInt32, alternate: UInt32, error: NSError) -> String {
+  func field(_ value: UInt32) -> String { value == UInt32.max ? "unknown" : String(value) }
+  func status(_ error: NSError) -> String {
+    let hex = String(format: "0x%08x", UInt32(truncatingIfNeeded: error.code))
+    return "\(error.domain) \(error.code) (\(hex))"
+  }
+  let classCode = interfaceClass == UInt32.max ? "unknown" : String(format: "0x%02x", interfaceClass)
+  let underlying = (error.userInfo[NSUnderlyingErrorKey] as? NSError).map { "; underlying \(status($0))" } ?? ""
+  return "USB interface open failed: configuration=\(configuration) interface=\(field(interfaceNumber))"
+    + " class=\(classCode) alternate=\(field(alternate)): \(status(error))\(underlying)"
+}
+
 final class CapturedDevice: SessionDevice {
   var device: IOUSBHostDevice?
   var interfaces = [IOUSBHostInterface]()
@@ -173,6 +186,7 @@ final class CapturedDevice: SessionDevice {
   private var highSpeed = false
   private var superSpeed = false
   private var interfaceByNumber = [UInt8: IOUSBHostInterface]()
+  private(set) var partialConfiguration: PartialConfiguration?
   var location: UInt32 = 0
   var disconnected: (() -> Void)?
   let queue = DispatchQueue(label: "org.sapd.longcable.usb.callbacks")
@@ -198,47 +212,90 @@ final class CapturedDevice: SessionDevice {
           if message == 0xe000_0010 { self?.disconnected?() }
         })
     }
-    try reconfigure(configuration)
+    partialConfiguration = nil
+    try configure(configuration, initial: true)
   }
   func reconfigure(_ configuration: UInt8) throws {
+    try configure(configuration, initial: false)
+  }
+  private func configure(_ configuration: UInt8, initial: Bool) throws {
     guard let device else { throw USBError.message("No capture") }
     clearInterfaces()
     try guarded { try device.__configure(withValue: Int(configuration), matchInterfaces: false) }
     usleep(500_000)
     let deadline = monotonicMS() + 2500
-    var last: Error = USBError.message("Interfaces not ready")
-    repeat {
+    while true {
+      var failures = [UInt32: String]()
       do {
-        try guarded { try openInterfaces() }
+        try guarded { try openInterfaces(configuration, failures: &failures) }
         return
-      } catch { last = error }
-      clearInterfaces()
-      usleep(100_000)
-    } while monotonicMS() < deadline
-    throw last
+      } catch {
+        if monotonicMS() + 100 < deadline {
+          clearInterfaces()
+          usleep(100_000)
+          continue
+        }
+        let port = String(format: "%08x", location)
+        for message in failures.values { EventLog.shared.write("USB port \(port): \(message)") }
+        // Never change the descriptors after import. A fresh attach retries every function.
+        if initial, !failures.isEmpty, let partial = try guarded({ partialView(failures: failures) }) {
+          partialConfiguration = partial
+          EventLog.shared.write("USB port \(port): partial capture; available interfaces \(partial.physicalNumbers)")
+          return
+        }
+        clearInterfaces()
+        throw error
+      }
+    }
   }
-  private func openInterfaces() throws {
-    guard let device = device else { throw USBError.message("No capture") }
+  private func partialView(failures: [UInt32: String]) -> PartialConfiguration? {
+    guard let device, let d = device.deviceDescriptor,
+      d.pointee.bDeviceClass == 0, d.pointee.bNumConfigurations == 1,
+      let c = device.configurationDescriptor else { return nil }
+    let bytes = descriptorData(c, Int(UInt16(littleEndian: c.pointee.wTotalLength)))
+    return PartialConfiguration(bytes, opened: Set(interfaceByNumber.keys), failed: Set(failures.keys))
+  }
+  private func openInterfaces(_ configuration: UInt8, failures: inout [UInt32: String]) throws {
+    guard let device else { throw USBError.message("No capture") }
     var iterator: io_iterator_t = 0
-    guard
-      IORegistryEntryGetChildIterator(device.ioService, kIOServicePlane, &iterator) == KERN_SUCCESS
+    guard IORegistryEntryGetChildIterator(device.ioService, kIOServicePlane, &iterator) == KERN_SUCCESS
     else { throw USBError.message("No interfaces") }
     defer { IOObjectRelease(iterator) }
+    var firstFailure: Error?
+    var seen = Set<UInt32>()
     while true {
       let s = IOIteratorNext(iterator)
       if s == 0 { break }
       defer { IOObjectRelease(s) }
       if IOObjectConformsTo(s, "IOUSBHostInterface") == 0 { continue }
-      let interface = try IOUSBHostInterface(
-        __ioService: s, options: [], queue: queue, interestHandler: nil)
-      interfaces.append(interface)
-      let number = interface.interfaceDescriptor.pointee.bInterfaceNumber
-      guard interfaceByNumber[number] == nil else { throw USBError.message("Duplicate interface") }
-      interfaceByNumber[number] = interface
-      try openPipes(interface, alternate: interface.interfaceDescriptor.pointee.bAlternateSetting)
+      let index = number(s, "bInterfaceNumber")
+      if let partialConfiguration, !partialConfiguration.physicalNumbers.contains(where: { UInt32($0) == index }) { continue }
+      guard index == UInt32.max || seen.insert(index).inserted else {
+        failures.removeAll()
+        throw USBError.message("Duplicate interface")
+      }
+      do {
+        let interface = try IOUSBHostInterface(__ioService: s, options: [], queue: queue, interestHandler: nil)
+        let desc = interface.interfaceDescriptor.pointee
+        guard interfaceByNumber[desc.bInterfaceNumber] == nil,
+          index == UInt32.max || UInt32(desc.bInterfaceNumber) == index else {
+          interface.destroy()
+          throw USBError.message("Invalid interface number")
+        }
+        do { try openPipes(interface, alternate: desc.bAlternateSetting) }
+        catch { interface.destroy(); throw error }
+        interfaces.append(interface)
+        interfaceByNumber[desc.bInterfaceNumber] = interface
+      } catch {
+        if firstFailure == nil { firstFailure = error }
+        failures[index] = interfaceOpenFailureMessage(configuration: configuration,
+          interfaceNumber: index, interfaceClass: number(s, "bInterfaceClass"),
+          alternate: number(s, "bAlternateSetting"), error: error as NSError)
+      }
     }
+    if let firstFailure { throw firstFailure }
     guard let config = device.configurationDescriptor, !interfaces.isEmpty,
-      interfaces.count == Int(config.pointee.bNumInterfaces)
+      interfaces.count == (partialConfiguration?.physicalNumbers.count ?? Int(config.pointee.bNumInterfaces))
     else { throw USBError.message("Incomplete interfaces") }
   }
   private func openPipes(_ interface: IOUSBHostInterface, alternate: UInt8,

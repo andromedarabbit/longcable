@@ -325,18 +325,7 @@ public final class USBServer {
     guard header[0] == 1, header[1] == 0x11, header.u32(4) == 0 else { return }
     let opcode = UInt16(header[2]) << 8 | UInt16(header[3])
     if opcode == 0x8005 {
-      var present = [Target]()
-      for t in targets where t.isEnabled {
-        if t.captureLock.try() {
-          _ = t.ensureIdentity()
-          t.captureLock.unlock()
-        }
-        if let service = findDevice(t.matchingConfig) {
-          IOObjectRelease(service)
-          if t.stateLock.withLock({ t.identity != nil }) { present.append(t) }
-        }
-      }
-      var identities = present.compactMap { target in target.stateLock.withLock { target.identity } }
+      var identities = targets.compactMap { $0.listedIdentity() }
       if virtualMic.isEnabled, let identity = virtualMic.identity { identities.append(identity) }
       guard c.operation(5, 0) else { return }
       var count = Data(count: 4)

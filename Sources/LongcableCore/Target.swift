@@ -21,6 +21,7 @@ final class Target: SessionTarget {
   let captureLock = NSLock()
   let stateLock = NSLock()
   var identity: Identity?
+  private var activeConfiguration: PartialConfiguration?
   private var identityRegistryID: UInt64?
   private let registryIdentity: (TargetConfig) -> UInt64?
   private let identityLoader: (TargetConfig, String, UInt32) throws -> Identity
@@ -45,11 +46,26 @@ final class Target: SessionTarget {
     location = String(format: "%08x", config.location)
   }
   var overlayLabel: String { config.label }
+  // A failure belongs to this slot. Never recapture a device to list a live session.
+  func listedIdentity() -> Identity? {
+    guard isEnabled else { return nil }
+    if captureLock.try() {
+      defer { captureLock.unlock() }
+      guard ensureIdentity() else { return nil }
+      return stateLock.withLock { enabled ? identity : nil }
+    }
+    guard registryIdentity(matchingConfig) != nil else { return nil }
+    return stateLock.withLock {
+      guard enabled, let identity else { return nil }
+      return activeConfiguration?.export(identity) ?? identity
+    }
+  }
   func openDevice(_ identity: Identity, disconnected: @escaping () -> Void) throws -> SessionDevice {
     let device = CapturedDevice()
     device.disconnected = disconnected
     try device.open(matchingConfig, configuration: identity.configuration,
       expectedRegistryID: identity.registryID == 0 ? nil : identity.registryID)
+    stateLock.withLock { activeConfiguration = device.partialConfiguration }
     return device
   }
   var isEnabled: Bool { stateLock.withLock { enabled } }
@@ -75,14 +91,16 @@ final class Target: SessionTarget {
     stateLock.withLock {
       state = "Connected to Windows"
       self.location = String(format: "%08x", location)
-      lastError = nil
+      lastError = activeConfiguration.map { "Partial USB connection: only interfaces \($0.physicalNumbers) are available. Reconnect to retry all interfaces." }
     }
   }
   func ended() {
     stateLock.withLock {
+      activeConfiguration = nil
       sessionConnection = nil
       pending = 0
-      state = enabled ? "Waiting for Windows" : "Available on this Mac"
+      if !enabled { state = "Available on this Mac" }
+      else if state != "Waiting for device" { state = "Waiting for Windows" }
     }
   }
   func failed(_ error: Error) {

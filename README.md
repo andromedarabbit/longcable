@@ -228,6 +228,14 @@ Longcable takes the whole device away from macOS while it is shared and gives it
 when you stop sharing. Bus IDs (`1-1`, `1-2`, …) stay stable across reconnects and Mac
 port changes, so the Windows side can remember them.
 
+A failed USB device does not take other shared devices offline. For a composite
+made up of independent HID and bulk-only storage interfaces, Longcable first
+tries to open the whole device. If an interface still fails after retries, Windows
+gets only the working interfaces for that connection. The missing function is
+not available on the Mac while captured. Reconnect to retry all functions.
+Devices with linked interfaces, alternate settings or multiple configurations
+still require a complete capture.
+
 [Longcable Mic](#forward-your-macs-microphone-to-windows-longcable-mic) is different: a
 virtual USB microphone (bus ID `2-1`) that Longcable creates itself, so the Mac keeps the
 real one.
